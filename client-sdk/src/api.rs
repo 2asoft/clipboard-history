@@ -3,6 +3,7 @@ use std::{
     io::{IoSlice, IoSliceMut},
     mem::MaybeUninit,
     os::fd::{AsFd, OwnedFd},
+    sync::Mutex,
 };
 
 use ringboard_core::{
@@ -12,10 +13,13 @@ use ringboard_core::{
         Request, Response, RingKind, SwapResponse,
     },
 };
-use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recvmsg,
-    sendmsg, socket_with,
+use rustix::{
+    io::{Errno, read},
+    net::{
+        AddressFamily, RecvAncillaryBuffer, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+        SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType, connect, recvmsg,
+        sendmsg, socket_with, socketpair,
+    },
 };
 
 use crate::{ClientError, Entry, EntryReader};
@@ -94,7 +98,7 @@ pub fn connect_to_paste_server(addr: &SocketAddrUnix) -> Result<OwnedFd, ClientE
     Ok(sock)
 }
 
-pub const PASTE_SERVER_PROTOCOL_VERSION: u8 = 2;
+pub const PASTE_SERVER_PROTOCOL_VERSION: u8 = 3;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -113,12 +117,21 @@ pub fn send_paste_buffer(
     reader: &mut EntryReader,
     trigger_paste: bool,
 ) -> ringboard_core::Result<()> {
+    static LAST_PASTE_CLIENT: Mutex<Option<OwnedFd>> = Mutex::new(None);
+
     let file = entry.to_file(reader)?;
     let mime = file.mime_type()?;
+    let (client_sock, server_sock) = socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_io_err(|| "Failed to create paste ack socketpair.")?;
 
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut ancillary = SendAncillaryBuffer::new(&mut space);
-    let fds = [file.as_fd()];
+    let fds = [file.as_fd(), server_sock.as_fd()];
     {
         let success = ancillary.push(SendAncillaryMessage::ScmRights(&fds));
         debug_assert!(success);
@@ -136,6 +149,33 @@ pub fn send_paste_buffer(
         SendFlags::empty(),
     )
     .map_io_err(|| "Failed to send paste entry to paste server.")?;
+    drop(server_sock);
+
+    let mut ack_buf = [MaybeUninit::uninit(); 1];
+    loop {
+        match read(&client_sock, &mut ack_buf) {
+            Err(Errno::INTR) => continue,
+            Ok(([], _)) => {
+                return Err(ringboard_core::Error::Io {
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Paste server closed connection without acknowledging.",
+                    ),
+                    context: "Failed to wait for paste ack.".into(),
+                });
+            }
+            Ok((_, _)) => break,
+            Err(e) => {
+                Err(e).map_io_err(|| "Failed to wait for paste ack.")?;
+            }
+        }
+    }
+
+    // Keep client_sock open until process exit (or next paste) when auto-paste is
+    // requested so the watcher can observe exact client exit via EPOLLHUP.
+    if let Ok(mut slot) = LAST_PASTE_CLIENT.lock() {
+        *slot = trigger_paste.then_some(client_sock);
+    }
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     convert::identity,
     fmt::{Debug, Formatter},
     fs::File,
@@ -74,8 +74,12 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
 
+const AUTO_PASTE_FALLBACK_DELAY: Duration = Duration::from_millis(150);
+const AUTO_PASTE_POST_CLOSE_DELAY: Duration = Duration::from_millis(150);
+const AUTO_PASTE_TUI_POST_EXIT_DELAY: Duration = Duration::from_millis(50);
 const AUTO_PASTE_SAFETY_DISARM_DELAY: Duration = Duration::from_secs(2);
 const RINGBOARD_EGUI_APP_ID: &str = "ringboard-egui";
+const PASTE_CLIENT_BASE_IDX: u64 = (IN_TRANSFER_BUFFERS + OUT_TRANSFER_BUFFERS + 2) as u64;
 
 #[derive(Error, Debug)]
 enum CliError {
@@ -172,7 +176,7 @@ fn run() -> Result<(), CliError> {
     let paste_socket = init_unix_server(paste_socket_file(), SocketType::DGRAM)?;
     debug!("Initialized paste server");
 
-    let mut ancillary_buf = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary_buf = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
 
     let epoll =
         epoll::create(epoll::CreateFlags::empty()).map_io_err(|| "Failed to create epoll.")?;
@@ -211,7 +215,7 @@ fn run() -> Result<(), CliError> {
         warn!("Virtual keyboard protocol not available: auto-paste will not work.");
     }
     if app.inner.wlr_foreign_toplevels.is_none() && app.inner.foreign_toplevels.is_none() {
-        warn!("Foreign toplevel protocol not available: auto-paste will not work.");
+        warn!("Foreign toplevel protocol not available: auto-paste will use timeout fallback.");
     }
     debug!("Wayland globals initialized.");
 
@@ -264,13 +268,14 @@ fn run() -> Result<(), CliError> {
                 PASTE_SERVER_IDX => handle_paste_event(
                     &paste_socket,
                     &mut ancillary_buf,
-                    &event_queue,
+                    &qh,
+                    &mut event_queue,
                     &mut app,
                     auto_paste,
                     &server,
                     &mut deduplicator,
                 )?,
-                _ => unreachable!(),
+                token @ PASTE_CLIENT_BASE_IDX.. => app.handle_paste_client_closed(token),
             }
         }
         app.handle_pending_paste_timeout();
@@ -735,35 +740,228 @@ fn wlr_state_is_activated(state: &[u8]) -> bool {
     const ACTIVATED: u32 =
         wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State::Activated as u32;
     state
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|&chunk| u32::from_ne_bytes(chunk) == ACTIVATED)
+        .chunks_exact(4)
+        .any(|chunk| u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) == ACTIVATED)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PendingPaste {
-    deadline: Instant,
-    armed_activation_seq: u64,
-    waiting_for_egui: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingPasteMode {
+    /// Waiting for wlr focus transfer to a non-ringboard-egui toplevel.
+    /// Safety timeout always disarms and never sends a paste.
+    WaitForWlrFocusTransfer,
+    /// Waiting for ext_foreign_toplevel_list_v1 focus transfer (e.g. COSMIC).
+    /// Safety timeout disarms while egui stays open; after egui exits, a short
+    /// post-close grace timeout sends the paste if no ext Done arrived.
+    WaitForExtFocusTransfer,
+    /// Waiting for a non-egui client (e.g. ringboard-tui) to exit via EPOLLHUP,
+    /// then briefly checking whether its terminal also closes before pasting.
+    WaitForClientExit,
+    /// Legacy socketless client without active ringboard-egui.
+    LegacyFallback,
+}
+
+#[derive(Default, Debug)]
+enum PendingPaste {
+    #[default]
+    Disarmed,
+    Armed {
+        deadline: Instant,
+        mode: PendingPasteMode,
+        armed_activation_seq: u64,
+        client_fd: Option<(u64, OwnedFd)>,
+        paste_on_timeout: bool,
+    },
 }
 
 impl PendingPaste {
-    fn arm_at(now: Instant, armed_activation_seq: u64, waiting_for_egui: bool) -> Self {
-        Self {
-            deadline: now + AUTO_PASTE_SAFETY_DISARM_DELAY,
+    fn arm_legacy(&mut self, armed_activation_seq: u64) {
+        self.arm_at(Instant::now(), armed_activation_seq);
+    }
+
+    fn arm_at(&mut self, now: Instant, armed_activation_seq: u64) {
+        *self = Self::Armed {
+            deadline: now + AUTO_PASTE_FALLBACK_DELAY,
+            mode: PendingPasteMode::LegacyFallback,
             armed_activation_seq,
-            waiting_for_egui,
+            client_fd: None,
+            paste_on_timeout: true,
+        };
+    }
+
+    fn arm_focus_transfer(
+        &mut self,
+        mode: PendingPasteMode,
+        armed_activation_seq: u64,
+        client: Option<(u64, OwnedFd)>,
+        epoll: impl AsFd,
+    ) -> Result<(), CliError> {
+        if let Some((token, ref fd)) = client {
+            epoll::add(
+                epoll,
+                fd,
+                epoll::EventData::new_u64(token),
+                epoll::EventFlags::IN | epoll::EventFlags::RDHUP,
+            )
+            .map_io_err(|| "Failed to register epoll interest in paste client socket.")?;
+        }
+        *self = Self::Armed {
+            deadline: Instant::now() + AUTO_PASTE_SAFETY_DISARM_DELAY,
+            mode,
+            armed_activation_seq,
+            client_fd: client,
+            paste_on_timeout: false,
+        };
+        Ok(())
+    }
+
+    fn arm_client_exit(
+        &mut self,
+        epoll: impl AsFd,
+        token: u64,
+        client_fd: OwnedFd,
+        armed_activation_seq: u64,
+    ) -> Result<(), CliError> {
+        epoll::add(
+            epoll,
+            &client_fd,
+            epoll::EventData::new_u64(token),
+            epoll::EventFlags::IN | epoll::EventFlags::RDHUP,
+        )
+        .map_io_err(|| "Failed to register epoll interest in paste client socket.")?;
+        *self = Self::Armed {
+            deadline: Instant::now() + AUTO_PASTE_SAFETY_DISARM_DELAY,
+            mode: PendingPasteMode::WaitForClientExit,
+            armed_activation_seq,
+            client_fd: Some((token, client_fd)),
+            paste_on_timeout: false,
+        };
+        Ok(())
+    }
+
+    fn on_client_closed(&mut self, token: u64, now: Instant) -> bool {
+        let Self::Armed {
+            deadline,
+            mode,
+            client_fd,
+            paste_on_timeout,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Some((active_token, _)) = client_fd else {
+            return false;
+        };
+        if *active_token != token {
+            return false;
+        }
+        client_fd.take();
+        match *mode {
+            PendingPasteMode::WaitForClientExit => {
+                // Give a dedicated terminal launcher (e.g. `foot -e ringboard-tui`) a brief
+                // window to close and activate the underlying window before pasting into the
+                // terminal itself.
+                *deadline = now + AUTO_PASTE_TUI_POST_EXIT_DELAY;
+                *paste_on_timeout = true;
+            }
+            PendingPasteMode::WaitForExtFocusTransfer => {
+                *deadline = now + AUTO_PASTE_POST_CLOSE_DELAY;
+                *paste_on_timeout = true;
+            }
+            PendingPasteMode::WaitForWlrFocusTransfer | PendingPasteMode::LegacyFallback => {}
+        }
+        true
+    }
+
+    fn can_trigger_on_toplevel_event(&self) -> bool {
+        match self {
+            Self::Disarmed => false,
+            Self::Armed {
+                mode: PendingPasteMode::WaitForClientExit,
+                client_fd: Some(_),
+                ..
+            } => false,
+            Self::Armed { .. } => true,
         }
     }
 
-    fn timeout_at(self, now: Instant) -> Timespec {
-        let remaining = self.deadline.saturating_duration_since(now);
-        Timespec::try_from(remaining).unwrap_or_default()
+    fn armed_activation_seq(&self) -> Option<u64> {
+        match self {
+            Self::Armed {
+                armed_activation_seq,
+                ..
+            } => Some(*armed_activation_seq),
+            Self::Disarmed => None,
+        }
     }
 
-    fn expired_at(self, now: Instant) -> bool {
-        now >= self.deadline
+    fn should_paste_on_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Armed {
+                paste_on_timeout: true,
+                ..
+            }
+        )
+    }
+
+    fn extend_at_least(&mut self, min_delay: Duration) {
+        self.extend_at_least_at(Instant::now(), min_delay);
+    }
+
+    fn extend_at_least_at(&mut self, now: Instant, min_delay: Duration) {
+        if let Self::Armed { deadline, .. } = self {
+            let min_deadline = now + min_delay;
+            if *deadline < min_deadline {
+                *deadline = min_deadline;
+            }
+        }
+    }
+
+    fn on_ext_ringboard_closed(&mut self, now: Instant) {
+        if let Self::Armed {
+            deadline,
+            mode: PendingPasteMode::WaitForExtFocusTransfer,
+            client_fd: None,
+            paste_on_timeout,
+            ..
+        } = self
+        {
+            *deadline = now + AUTO_PASTE_POST_CLOSE_DELAY;
+            *paste_on_timeout = true;
+        }
+    }
+
+    fn disarm(&mut self) {
+        *self = Self::Disarmed;
+    }
+
+    #[cfg(test)]
+    const fn is_armed(&self) -> bool {
+        matches!(self, Self::Armed { .. })
+    }
+
+    fn timeout(&self) -> Option<Timespec> {
+        self.timeout_at(Instant::now())
+    }
+
+    fn timeout_at(&self, now: Instant) -> Option<Timespec> {
+        let Self::Armed { deadline, .. } = self else {
+            return None;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        Some(Timespec::try_from(remaining).unwrap_or_default())
+    }
+
+    fn expired(&self) -> bool {
+        self.expired_at(Instant::now())
+    }
+
+    fn expired_at(&self, now: Instant) -> bool {
+        let Self::Armed { deadline, .. } = self else {
+            return false;
+        };
+        now >= *deadline
     }
 }
 
@@ -773,14 +971,16 @@ struct AppDefault {
     virtual_keyboard_manager: Option<ZwpVirtualKeyboardManagerV1>,
     foreign_toplevels: Option<AutoDestroy<ExtForeignToplevelListV1>>,
     wlr_foreign_toplevels: Option<AutoDestroy<ZwlrForeignToplevelManagerV1>>,
+    ext_ringboard_toplevels: HashSet<ObjectId, BuildHasherDefault<FxHasher>>,
     wlr_toplevels: HashMap<ObjectId, WlrToplevelState, BuildHasherDefault<FxHasher>>,
     wlr_activation_seq: u64,
+    next_paste_client_gen: u64,
     seats: Seats,
     pending_offers: PendingOffers,
 
     sources: Sources,
     outgoing_transfers: OutgoingTransfers,
-    pending_paste: Option<PendingPaste>,
+    pending_paste: PendingPaste,
 
     tmp_file_unsupported: bool,
 
@@ -795,16 +995,24 @@ struct App {
 
 impl App {
     fn pending_paste_timeout(&self) -> Option<Timespec> {
-        self.inner
-            .pending_paste
-            .map(|pending| pending.timeout_at(Instant::now()))
+        self.inner.pending_paste.timeout()
     }
 
     fn has_active_ringboard_egui(&self) -> bool {
-        self.inner
-            .wlr_toplevels
-            .values()
-            .any(|t| t.is_ringboard_egui && t.activated)
+        if self.inner.wlr_foreign_toplevels.is_some() {
+            self.inner
+                .wlr_toplevels
+                .values()
+                .any(|t| t.is_ringboard_egui && t.activated)
+        } else {
+            !self.inner.ext_ringboard_toplevels.is_empty()
+        }
+    }
+
+    fn alloc_paste_client_token(&mut self) -> u64 {
+        let token = PASTE_CLIENT_BASE_IDX + self.inner.next_paste_client_gen;
+        self.inner.next_paste_client_gen = self.inner.next_paste_client_gen.wrapping_add(1);
+        token
     }
 
     fn has_target_activated_since(&self, armed_seq: u64) -> bool {
@@ -814,31 +1022,38 @@ impl App {
             .any(|t| !t.is_ringboard_egui && t.activated && t.activated_seq > armed_seq)
     }
 
-    fn handle_pending_paste_timeout(&mut self) {
-        if self
+    fn handle_paste_client_closed(&mut self, token: u64) {
+        if !self
             .inner
             .pending_paste
-            .is_some_and(|pending| pending.expired_at(Instant::now()))
+            .on_client_closed(token, Instant::now())
         {
+            trace!("Ignoring stale paste client close event for token {token}.");
+        }
+    }
+
+    fn handle_pending_paste_timeout(&mut self) {
+        if !self.inner.pending_paste.expired() {
+            return;
+        }
+
+        if self.inner.pending_paste.should_paste_on_timeout() && !self.has_active_ringboard_egui() {
+            debug!("Sending pending paste after fallback timeout.");
+            self.send_pending_paste();
+        } else {
             debug!("Disarming pending paste after safety timeout.");
-            self.inner.pending_paste = None;
+            self.inner.pending_paste.disarm();
         }
     }
 
     fn send_pending_paste(&mut self) {
-        if self
-            .inner
-            .pending_paste
-            .take()
-            .is_none_or(|pending| pending.expired_at(Instant::now()))
-        {
-            debug!("Disarming expired pending paste instead of pasting.");
-            return;
-        }
         if let Some((_, _, _, Some(keyboard))) = self.inner.seats.get(self.inner.seats.active) {
             virtual_keyboard::paste(keyboard);
             info!("Sent paste command.");
+        } else {
+            warn!("Pending paste had no virtual keyboard, dropping paste command.");
         }
+        self.inner.pending_paste.disarm();
     }
 }
 
@@ -1240,9 +1455,10 @@ struct OutgoingTransfer {
 
 fn handle_paste_event(
     paste_socket: impl AsFd,
-    ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(1))],
+    ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(2))],
 
-    event_queue: &EventQueue<App>,
+    qh: &QueueHandle<App>,
+    event_queue: &mut EventQueue<App>,
     app: &mut App,
     auto_paste: bool,
 
@@ -1282,9 +1498,20 @@ fn handle_paste_event(
             ..
         },
         fd,
-    ) = read_paste_command(paste_socket, ancillary_buf)?;
+        ack,
+    ) = match read_paste_command(paste_socket, ancillary_buf) {
+        Ok(res) => res,
+        Err(
+            e @ (ringboard_sdk::ClientError::VersionMismatch { .. }
+            | ringboard_sdk::ClientError::InvalidResponse { .. }),
+        ) => {
+            warn!("Ignoring invalid paste command: {e:?}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     debug!("Received paste command: {cmd:?}");
-    app.inner.pending_paste = None;
+    app.inner.pending_paste.disarm();
 
     MoveToFrontRequest::send(&server, id, None, SendFlags::empty())?;
     let guard = MoveToFrontGuard(
@@ -1314,7 +1541,10 @@ fn handle_paste_event(
         info!("Clearing selections.");
         device.set_primary_selection(None);
         device.set_selection(None);
-        event_queue.flush().map_err(DispatchError::from)?;
+        event_queue.roundtrip(app)?;
+        if let Some(ack) = ack {
+            let _ = rustix::io::write(&ack, &[1]);
+        }
         return Ok(());
     };
 
@@ -1328,11 +1558,10 @@ fn handle_paste_event(
     *fd_ = Some(MaybeRc::new(fd));
     *len = guard.1.as_ref().map_or(0, Mmap::len);
 
-    let qh = event_queue.handle();
     let supported_mimes = generate_supported_mimes(&mime);
     trace!("Offering mimes: {supported_mimes:?}");
     for (i, slot) in open.iter_mut().enumerate() {
-        let source = AutoDestroy(manager.create_data_source(&qh, i));
+        let source = AutoDestroy(manager.create_data_source(qh, i));
         for mime in &supported_mimes {
             source.offer((*mime).to_string());
         }
@@ -1344,23 +1573,61 @@ fn handle_paste_event(
         *slot = Some(source);
     }
     info!("Claimed selection ownership.");
-    event_queue.flush().map_err(DispatchError::from)?;
 
-    if auto_paste && trigger_paste {
+    let should_arm = if auto_paste && trigger_paste {
         if virtual_keyboard.is_none() {
             if let Some(virtual_keyboard_manager) = app.inner.virtual_keyboard_manager.as_ref() {
-                let keyboard = virtual_keyboard::make(virtual_keyboard_manager, seat, &qh)?;
+                let keyboard = virtual_keyboard::make(virtual_keyboard_manager, seat, qh)?;
                 *virtual_keyboard = Some(AutoDestroy(keyboard));
             } else {
                 warn!("Virtual keyboard protocol not available: auto-paste will not work.");
             }
         }
-        if virtual_keyboard.is_some() {
-            app.inner.pending_paste = Some(PendingPaste::arm_at(
-                Instant::now(),
-                app.inner.wlr_activation_seq,
-                app.has_active_ringboard_egui(),
-            ));
+        virtual_keyboard.is_some()
+    } else {
+        false
+    };
+
+    // Commit selection ownership (and any newly created virtual keyboard) with the
+    // compositor before unblocking the client so a fast manual Ctrl+V sees the new entry.
+    event_queue.roundtrip(app)?;
+    let has_egui = app.has_active_ringboard_egui();
+    let has_wlr = app.inner.wlr_foreign_toplevels.is_some();
+    let armed_seq = app.inner.wlr_activation_seq;
+    if let Some(ack) = ack {
+        let _ = rustix::io::write(&ack, &[1]);
+        if should_arm {
+            let token = app.alloc_paste_client_token();
+            if has_egui {
+                let mode = if has_wlr {
+                    PendingPasteMode::WaitForWlrFocusTransfer
+                } else {
+                    PendingPasteMode::WaitForExtFocusTransfer
+                };
+                app.inner.pending_paste.arm_focus_transfer(
+                    mode,
+                    armed_seq,
+                    Some((token, ack)),
+                    &app.epoll,
+                )?;
+            } else {
+                app.inner
+                    .pending_paste
+                    .arm_client_exit(&app.epoll, token, ack, armed_seq)?;
+            }
+        }
+    } else if should_arm {
+        if has_egui {
+            let mode = if has_wlr {
+                PendingPasteMode::WaitForWlrFocusTransfer
+            } else {
+                PendingPasteMode::WaitForExtFocusTransfer
+            };
+            app.inner
+                .pending_paste
+                .arm_focus_transfer(mode, armed_seq, None, &app.epoll)?;
+        } else {
+            app.inner.pending_paste.arm_legacy(armed_seq);
         }
     }
 
@@ -1506,14 +1773,35 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for App {
         use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
 
         trace!("Foreign top level handle event: {event:?}");
-        if this.inner.wlr_foreign_toplevels.is_none()
-            && this.inner.pending_paste.is_some()
-            && matches!(event, Event::Done)
-        {
-            this.send_pending_paste();
-        }
-        if matches!(event, Event::Closed) {
-            handle.destroy();
+        match &event {
+            Event::AppId { app_id } => {
+                if app_id == RINGBOARD_EGUI_APP_ID {
+                    this.inner.ext_ringboard_toplevels.insert(handle.id());
+                } else {
+                    this.inner.ext_ringboard_toplevels.remove(&handle.id());
+                }
+            }
+            Event::Closed => {
+                let was_ringboard = this.inner.ext_ringboard_toplevels.remove(&handle.id());
+                if this.inner.wlr_foreign_toplevels.is_none() && was_ringboard {
+                    this.inner
+                        .pending_paste
+                        .on_ext_ringboard_closed(Instant::now());
+                    this.inner
+                        .pending_paste
+                        .extend_at_least(AUTO_PASTE_POST_CLOSE_DELAY);
+                }
+                handle.destroy();
+            }
+            Event::Done => {
+                if this.inner.wlr_foreign_toplevels.is_none()
+                    && this.inner.pending_paste.can_trigger_on_toplevel_event()
+                    && !this.has_active_ringboard_egui()
+                {
+                    this.send_pending_paste();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1581,7 +1869,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
                     .pending_activated = wlr_state_is_activated(state);
             }
             Event::Done => {
-                let (is_ringboard, activated, became_activated, egui_deactivated) = {
+                let (is_ringboard, became_activated, egui_deactivated) = {
                     let entry = this.inner.wlr_toplevels.entry(handle.id()).or_default();
                     let was_activated = entry.activated;
                     let was_ringboard = entry.is_ringboard_egui;
@@ -1594,21 +1882,19 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
                         entry.activated_seq = this.inner.wlr_activation_seq;
                     }
                     let egui_deactivated = was_ringboard && was_activated && !entry.activated;
-                    (
-                        entry.is_ringboard_egui,
-                        entry.activated,
-                        became_activated,
-                        egui_deactivated,
-                    )
+                    (entry.is_ringboard_egui, became_activated, egui_deactivated)
                 };
-                if let Some(pending) = this.inner.pending_paste
+                if this.inner.pending_paste.can_trigger_on_toplevel_event()
                     && !this.has_active_ringboard_egui()
-                    && ((!is_ringboard && became_activated)
-                        || (!pending.waiting_for_egui && !is_ringboard && activated)
-                        || (egui_deactivated
-                            && this.has_target_activated_since(pending.armed_activation_seq)))
                 {
-                    this.send_pending_paste();
+                    if !is_ringboard && became_activated {
+                        this.send_pending_paste();
+                    } else if egui_deactivated
+                        && let Some(armed_seq) = this.inner.pending_paste.armed_activation_seq()
+                        && this.has_target_activated_since(armed_seq)
+                    {
+                        this.send_pending_paste();
+                    }
                 }
             }
             Event::Closed => {
@@ -1619,9 +1905,10 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
                     .is_some_and(|t| t.is_ringboard_egui);
                 handle.destroy();
                 if was_ringboard
-                    && let Some(pending) = this.inner.pending_paste
+                    && this.inner.pending_paste.can_trigger_on_toplevel_event()
                     && !this.has_active_ringboard_egui()
-                    && this.has_target_activated_since(pending.armed_activation_seq)
+                    && let Some(armed_seq) = this.inner.pending_paste.armed_activation_seq()
+                    && this.has_target_activated_since(armed_seq)
                 {
                     this.send_pending_paste();
                 }
@@ -1700,31 +1987,150 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_paste_expires_at_deadline_and_clamps_timeout() {
-        let start = Instant::now();
-        let pending = PendingPaste::arm_at(start, 42, true);
-        let before = start + AUTO_PASTE_SAFETY_DISARM_DELAY - Duration::from_millis(1);
-        let at_deadline = start + AUTO_PASTE_SAFETY_DISARM_DELAY;
-        let after = at_deadline + Duration::from_millis(50);
+    fn disarmed_pending_paste_has_no_timeout_and_is_not_expired() {
+        // Arrange
+        let now = Instant::now();
+        let state = PendingPaste::default();
 
-        assert!(!pending.expired_at(before));
-        assert!(pending.expired_at(at_deadline));
-        assert!(pending.expired_at(after));
-        assert_eq!(
-            pending.timeout_at(after),
-            Timespec::try_from(Duration::ZERO).unwrap()
-        );
+        // Act
+        let armed = state.is_armed();
+        let timeout = state.timeout_at(now);
+        let expired = state.expired_at(now);
+
+        // Assert
+        assert!(!armed);
+        assert!(timeout.is_none());
+        assert!(!expired);
     }
 
     #[test]
-    fn wlr_state_detects_activated_flag() {
+    fn armed_pending_paste_expires_at_deadline_and_clamps_timeout_to_zero() {
+        // Arrange
+        let start = Instant::now();
+        let mut state = PendingPaste::default();
+
+        // Act
+        state.arm_at(start, 0);
+        let before = start + AUTO_PASTE_FALLBACK_DELAY - Duration::from_millis(1);
+        let at_deadline = start + AUTO_PASTE_FALLBACK_DELAY;
+        let after = at_deadline + Duration::from_millis(50);
+
+        // Assert
+        assert!(state.is_armed());
+        assert!(!state.expired_at(before));
+        assert!(state.expired_at(at_deadline));
+        assert!(state.expired_at(after));
+        let zero = Timespec::try_from(Duration::ZERO).unwrap();
+        assert_eq!(state.timeout_at(after), Some(zero));
+    }
+
+    #[test]
+    fn disarming_clears_armed_state_and_timeout() {
+        // Arrange
+        let start = Instant::now();
+        let mut state = PendingPaste::default();
+        state.arm_at(start, 0);
+
+        // Act
+        state.disarm();
+
+        // Assert
+        assert!(!state.is_armed());
+        assert!(state.timeout_at(start).is_none());
+        assert!(!state.expired_at(start + AUTO_PASTE_FALLBACK_DELAY));
+    }
+
+    #[test]
+    fn wlr_state_detects_activated_flag_in_native_endian_array() {
+        // Arrange
         use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State;
+        let inactive = [State::Maximized as u32, State::Fullscreen as u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>();
+        let active = [State::Maximized as u32, State::Activated as u32]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect::<Vec<_>>();
 
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&(State::Maximized as u32).to_ne_bytes());
-        assert!(!wlr_state_is_activated(&bytes));
+        // Act
+        let inactive_res = wlr_state_is_activated(&inactive);
+        let active_res = wlr_state_is_activated(&active);
+        let empty_res = wlr_state_is_activated(&[]);
 
-        bytes.extend_from_slice(&(State::Activated as u32).to_ne_bytes());
-        assert!(wlr_state_is_activated(&bytes));
+        // Assert
+        assert!(!inactive_res);
+        assert!(active_res);
+        assert!(!empty_res);
+    }
+
+    #[test]
+    fn extend_at_least_preserves_later_deadline_and_extends_near_deadline() {
+        // Arrange
+        let start = Instant::now();
+        let mut state = PendingPaste::default();
+        state.arm_at(start, 0);
+
+        // Act
+        state.extend_at_least_at(start, AUTO_PASTE_POST_CLOSE_DELAY);
+        let early_expired = state.expired_at(start + AUTO_PASTE_FALLBACK_DELAY);
+
+        let near_end = start + AUTO_PASTE_FALLBACK_DELAY - Duration::from_millis(5);
+        state.extend_at_least_at(near_end, AUTO_PASTE_POST_CLOSE_DELAY);
+        let still_pending_at_original = !state.expired_at(start + AUTO_PASTE_FALLBACK_DELAY);
+        let expired_after_grace = state.expired_at(near_end + AUTO_PASTE_POST_CLOSE_DELAY);
+
+        // Assert
+        assert!(early_expired);
+        assert!(still_pending_at_original);
+        assert!(expired_after_grace);
+    }
+
+    #[test]
+    fn wlr_focus_transfer_timeout_never_pastes_even_after_client_exit() {
+        // Arrange
+        let epoll = epoll::create(epoll::CreateFlags::empty()).unwrap();
+        let (r, _w) = pipe().unwrap();
+        let mut state = PendingPaste::default();
+        state
+            .arm_focus_transfer(
+                PendingPasteMode::WaitForWlrFocusTransfer,
+                7,
+                Some((PASTE_CLIENT_BASE_IDX, r)),
+                &epoll,
+            )
+            .unwrap();
+
+        // Act
+        let closed = state.on_client_closed(PASTE_CLIENT_BASE_IDX, Instant::now());
+
+        // Assert
+        assert!(closed);
+        assert!(!state.should_paste_on_timeout());
+    }
+
+    #[test]
+    fn client_exit_mode_blocks_toplevel_triggers_and_ignores_stale_tokens() {
+        // Arrange
+        let epoll = epoll::create(epoll::CreateFlags::empty()).unwrap();
+        let (r, _w) = pipe().unwrap();
+        let mut state = PendingPaste::default();
+        let token = PASTE_CLIENT_BASE_IDX + 5;
+        state.arm_client_exit(&epoll, token, r, 3).unwrap();
+
+        // Act
+        let before_close = state.can_trigger_on_toplevel_event();
+        let stale_handled = state.on_client_closed(PASTE_CLIENT_BASE_IDX + 4, Instant::now());
+        let after_stale = state.can_trigger_on_toplevel_event();
+        let real_handled = state.on_client_closed(token, Instant::now());
+        let after_real = state.can_trigger_on_toplevel_event();
+
+        // Assert
+        assert!(!before_close);
+        assert!(!stale_handled);
+        assert!(!after_stale);
+        assert!(real_handled);
+        assert!(after_real);
+        assert!(state.should_paste_on_timeout());
     }
 }

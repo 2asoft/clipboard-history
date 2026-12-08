@@ -357,7 +357,7 @@ fn run() -> Result<(), CliError> {
     };
     debug!("Initialized paste server");
 
-    let mut ancillary_buf = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut ancillary_buf = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
     let mut last_paste = None;
     let mut clear_selection_mask = 0;
 
@@ -1083,7 +1083,7 @@ fn handle_paste_event(
     deduplicator: &mut CopyDeduplication,
     paste_window: Window,
     paste_socket: impl AsFd,
-    ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(1))],
+    ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(2))],
     last_paste: &mut Option<(PasteFile, PasteAtom)>,
     clear_selection_mask: &mut u8,
     auto_paste: bool,
@@ -1129,7 +1129,18 @@ fn handle_paste_event(
             ..
         },
         fd,
-    ) = read_paste_command(paste_socket, ancillary_buf)?;
+        ack,
+    ) = match read_paste_command(paste_socket, ancillary_buf) {
+        Ok(res) => res,
+        Err(
+            e @ (ringboard_sdk::ClientError::VersionMismatch { .. }
+            | ringboard_sdk::ClientError::InvalidResponse { .. }),
+        ) => {
+            warn!("Ignoring invalid paste command: {e:?}");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
     debug!("Received paste command: {cmd:?}");
 
     MoveToFrontRequest::send(&server, id, None, SendFlags::empty())?;
@@ -1179,7 +1190,11 @@ fn handle_paste_event(
     debug!("Claiming selection ownership.");
     conn.set_selection_owner(paste_window, clipboard_atom, x11rb::CURRENT_TIME)?;
     conn.set_selection_owner(paste_window, primary_atom, x11rb::CURRENT_TIME)?;
+    conn.flush()?;
     *clear_selection_mask = 0;
+    if let Some(ack) = ack {
+        let _ = rustix::io::write(&ack, &[1]);
+    }
 
     if auto_paste && trigger_paste {
         trace!("Preparing to send paste command.");

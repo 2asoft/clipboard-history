@@ -16,8 +16,8 @@ use crate::{
 
 pub fn read_paste_command(
     paste_socket: impl AsFd,
-    ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(1))],
-) -> Result<(PasteCommand, Option<OwnedFd>), ClientError> {
+    ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(2))],
+) -> Result<(PasteCommand, Option<OwnedFd>, Option<OwnedFd>), ClientError> {
     let mut buf = [0; size_of::<PasteCommand>()];
     let mut ancillary = RecvAncillaryBuffer::new(ancillary_buf);
     let msg = recvmsg(
@@ -42,11 +42,16 @@ pub fn read_paste_command(
     debug_assert!(!msg.flags.contains(ReturnFlags::TRUNC));
 
     let mut data = None;
+    let mut ack = None;
     for msg in ancillary.drain() {
         if let ScmRights(received_fds) = msg {
             for fd in received_fds {
-                debug_assert!(data.is_none());
-                data = Some(fd);
+                if data.is_none() {
+                    data = Some(fd);
+                } else {
+                    debug_assert!(ack.is_none());
+                    ack = Some(fd);
+                }
             }
         }
     }
@@ -54,5 +59,6 @@ pub fn read_paste_command(
     Ok((
         unsafe { buf.as_ptr().cast::<PasteCommand>().read_unaligned() },
         data,
+        ack,
     ))
 }
