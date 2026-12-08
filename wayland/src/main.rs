@@ -1,9 +1,6 @@
 use std::{
-    cell::LazyCell,
     collections::HashMap,
     convert::identity,
-    env,
-    ffi::OsStr,
     fmt::{Debug, Formatter},
     fs::File,
     hash::BuildHasherDefault,
@@ -12,11 +9,9 @@ use std::{
     mem,
     mem::{ManuallyDrop, MaybeUninit},
     ops::Deref,
-    os::{
-        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use arrayvec::ArrayVec;
@@ -43,7 +38,7 @@ use ringboard_sdk::{
 };
 use rustc_hash::FxHasher;
 use rustix::{
-    event::epoll,
+    event::{Timespec, epoll},
     fs::{CWD, MemfdFlags, Mode, OFlags, memfd_create},
     io::Errno,
     net::{RecvFlags, SendFlags, SocketAddrUnix, SocketType},
@@ -51,8 +46,8 @@ use rustix::{
 };
 use thiserror::Error;
 use wayland_client::{
-    ConnectError, Connection, Dispatch, DispatchError, Proxy, QueueHandle,
-    backend::WaylandError,
+    ConnectError, Connection, Dispatch, DispatchError, EventQueue, Proxy, QueueHandle,
+    backend::{ObjectId, WaylandError},
     event_created_child,
     protocol::{
         wl_keyboard::WlKeyboard, wl_registry, wl_registry::WlRegistry, wl_seat, wl_seat::WlSeat,
@@ -74,6 +69,13 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
 };
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1,
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
+
+const AUTO_PASTE_SAFETY_DISARM_DELAY: Duration = Duration::from_secs(2);
+const RINGBOARD_EGUI_APP_ID: &str = "ringboard-egui";
 
 #[derive(Error, Debug)]
 enum CliError {
@@ -188,15 +190,6 @@ fn run() -> Result<(), CliError> {
     let mut app = App {
         inner: AppDefault::default(),
         epoll,
-        de: LazyCell::new(|| {
-            match env::var_os("XDG_CURRENT_DESKTOP")
-                .as_deref()
-                .map(OsStr::as_bytes)
-            {
-                Some(b"COSMIC") => De::Cosmic,
-                _ => De::Other,
-            }
-        }),
     };
 
     let mut event_queue = conn.new_event_queue();
@@ -217,7 +210,7 @@ fn run() -> Result<(), CliError> {
     if app.inner.virtual_keyboard_manager.is_none() {
         warn!("Virtual keyboard protocol not available: auto-paste will not work.");
     }
-    if app.inner.foreign_toplevels.is_none() {
+    if app.inner.wlr_foreign_toplevels.is_none() && app.inner.foreign_toplevels.is_none() {
         warn!("Foreign toplevel protocol not available: auto-paste will not work.");
     }
     debug!("Wayland globals initialized.");
@@ -233,10 +226,15 @@ fn run() -> Result<(), CliError> {
 
         trace!("Waiting for event.");
         let mut epoll_events = [MaybeUninit::uninit(); 4];
-        let (epoll_events, _) = match epoll::wait(&app.epoll, &mut epoll_events, None) {
+        let timeout = app.pending_paste_timeout();
+        let (epoll_events, _) = match epoll::wait(&app.epoll, &mut epoll_events, timeout.as_ref()) {
             Err(Errno::INTR) => continue,
             r => r.map_io_err(|| "Failed to wait for epoll events.")?,
         };
+        if epoll_events.is_empty() {
+            app.handle_pending_paste_timeout();
+            continue;
+        }
         for &mut epoll::Event { flags: _, data } in epoll_events {
             const OUT_START_IDX: u64 = IN_TRANSFER_BUFFERS as u64;
             const WAYLAND_IDX: u64 = OUT_START_IDX + OUT_TRANSFER_BUFFERS as u64;
@@ -266,19 +264,16 @@ fn run() -> Result<(), CliError> {
                 PASTE_SERVER_IDX => handle_paste_event(
                     &paste_socket,
                     &mut ancillary_buf,
-                    &qh,
-                    app.inner.manager.as_ref(),
-                    app.inner.virtual_keyboard_manager.as_ref(),
-                    &mut app.inner.seats,
+                    &event_queue,
+                    &mut app,
                     auto_paste,
-                    &mut app.inner.pending_paste,
-                    &mut app.inner.sources,
                     &server,
                     &mut deduplicator,
                 )?,
                 _ => unreachable!(),
             }
         }
+        app.handle_pending_paste_timeout();
     }
 }
 
@@ -335,6 +330,18 @@ impl Destroyable for ExtForeignToplevelListV1 {
 }
 
 impl Destroyable for ExtForeignToplevelHandleV1 {
+    fn destroy(&self) {
+        self.destroy();
+    }
+}
+
+impl Destroyable for ZwlrForeignToplevelManagerV1 {
+    fn destroy(&self) {
+        self.stop();
+    }
+}
+
+impl Destroyable for ZwlrForeignToplevelHandleV1 {
     fn destroy(&self) {
         self.destroy();
     }
@@ -715,10 +722,49 @@ impl PendingOffers {
     }
 }
 
-#[derive(Debug)]
-enum De {
-    Cosmic,
-    Other,
+#[derive(Default, Debug)]
+struct WlrToplevelState {
+    pending_is_ringboard_egui: bool,
+    pending_activated: bool,
+    is_ringboard_egui: bool,
+    activated: bool,
+    activated_seq: u64,
+}
+
+fn wlr_state_is_activated(state: &[u8]) -> bool {
+    const ACTIVATED: u32 =
+        wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State::Activated as u32;
+    state
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|&chunk| u32::from_ne_bytes(chunk) == ACTIVATED)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPaste {
+    deadline: Instant,
+    armed_activation_seq: u64,
+    waiting_for_egui: bool,
+}
+
+impl PendingPaste {
+    fn arm_at(now: Instant, armed_activation_seq: u64, waiting_for_egui: bool) -> Self {
+        Self {
+            deadline: now + AUTO_PASTE_SAFETY_DISARM_DELAY,
+            armed_activation_seq,
+            waiting_for_egui,
+        }
+    }
+
+    fn timeout_at(self, now: Instant) -> Timespec {
+        let remaining = self.deadline.saturating_duration_since(now);
+        Timespec::try_from(remaining).unwrap_or_default()
+    }
+
+    fn expired_at(self, now: Instant) -> bool {
+        now >= self.deadline
+    }
 }
 
 #[derive(Default, Debug)]
@@ -726,12 +772,15 @@ struct AppDefault {
     manager: Option<AutoDestroy<ExtDataControlManagerV1>>,
     virtual_keyboard_manager: Option<ZwpVirtualKeyboardManagerV1>,
     foreign_toplevels: Option<AutoDestroy<ExtForeignToplevelListV1>>,
+    wlr_foreign_toplevels: Option<AutoDestroy<ZwlrForeignToplevelManagerV1>>,
+    wlr_toplevels: HashMap<ObjectId, WlrToplevelState, BuildHasherDefault<FxHasher>>,
+    wlr_activation_seq: u64,
     seats: Seats,
     pending_offers: PendingOffers,
 
     sources: Sources,
     outgoing_transfers: OutgoingTransfers,
-    pending_paste: bool,
+    pending_paste: Option<PendingPaste>,
 
     tmp_file_unsupported: bool,
 
@@ -742,7 +791,55 @@ struct AppDefault {
 struct App {
     inner: AppDefault,
     epoll: OwnedFd,
-    de: LazyCell<De>,
+}
+
+impl App {
+    fn pending_paste_timeout(&self) -> Option<Timespec> {
+        self.inner
+            .pending_paste
+            .map(|pending| pending.timeout_at(Instant::now()))
+    }
+
+    fn has_active_ringboard_egui(&self) -> bool {
+        self.inner
+            .wlr_toplevels
+            .values()
+            .any(|t| t.is_ringboard_egui && t.activated)
+    }
+
+    fn has_target_activated_since(&self, armed_seq: u64) -> bool {
+        self.inner
+            .wlr_toplevels
+            .values()
+            .any(|t| !t.is_ringboard_egui && t.activated && t.activated_seq > armed_seq)
+    }
+
+    fn handle_pending_paste_timeout(&mut self) {
+        if self
+            .inner
+            .pending_paste
+            .is_some_and(|pending| pending.expired_at(Instant::now()))
+        {
+            debug!("Disarming pending paste after safety timeout.");
+            self.inner.pending_paste = None;
+        }
+    }
+
+    fn send_pending_paste(&mut self) {
+        if self
+            .inner
+            .pending_paste
+            .take()
+            .is_none_or(|pending| pending.expired_at(Instant::now()))
+        {
+            debug!("Disarming expired pending paste instead of pasting.");
+            return;
+        }
+        if let Some((_, _, _, Some(keyboard))) = self.inner.seats.get(self.inner.seats.active) {
+            virtual_keyboard::paste(keyboard);
+            info!("Sent paste command.");
+        }
+    }
 }
 
 impl Dispatch<WlRegistry, ()> for App {
@@ -806,6 +903,14 @@ impl Dispatch<WlRegistry, ()> for App {
             registry,
             qh,
             &mut this.inner.foreign_toplevels,
+            AutoDestroy,
+            &mut this.inner.error,
+            &event,
+        );
+        singleton(
+            registry,
+            qh,
+            &mut this.inner.wlr_foreign_toplevels,
             AutoDestroy,
             &mut this.inner.error,
             &event,
@@ -1137,13 +1242,9 @@ fn handle_paste_event(
     paste_socket: impl AsFd,
     ancillary_buf: &mut [MaybeUninit<u8>; rustix::cmsg_space!(ScmRights(1))],
 
-    qh: &QueueHandle<App>,
-    manager: Option<&AutoDestroy<ExtDataControlManagerV1>>,
-    virtual_keyboard_manager: Option<&ZwpVirtualKeyboardManagerV1>,
-    seats: &mut Seats,
+    event_queue: &EventQueue<App>,
+    app: &mut App,
     auto_paste: bool,
-    pending_paste: &mut bool,
-    sources: &mut Sources,
 
     server: impl AsFd,
     deduplicator: &mut CopyDeduplication,
@@ -1183,6 +1284,7 @@ fn handle_paste_event(
         fd,
     ) = read_paste_command(paste_socket, ancillary_buf)?;
     debug!("Received paste command: {cmd:?}");
+    app.inner.pending_paste = None;
 
     MoveToFrontRequest::send(&server, id, None, SendFlags::empty())?;
     let guard = MoveToFrontGuard(
@@ -1198,11 +1300,12 @@ fn handle_paste_event(
         debug!("Paste file is {} bytes long.", data.len());
     }
 
-    let Some(manager) = manager else {
+    let Some(manager) = app.inner.manager.as_ref() else {
         debug!("No manager for paste.");
         return Ok(());
     };
-    let Some((seat, device, _, virtual_keyboard)) = seats.get_mut(seats.active) else {
+    let Some((seat, device, _, virtual_keyboard)) = app.inner.seats.get_mut(app.inner.seats.active)
+    else {
         warn!("Received paste command with no seats to paste into, ignoring.");
         return Ok(());
     };
@@ -1211,6 +1314,7 @@ fn handle_paste_event(
         info!("Clearing selections.");
         device.set_primary_selection(None);
         device.set_selection(None);
+        event_queue.flush().map_err(DispatchError::from)?;
         return Ok(());
     };
 
@@ -1219,15 +1323,16 @@ fn handle_paste_event(
         fd: fd_,
         len,
         open,
-    } = sources;
+    } = &mut app.inner.sources;
     *mime_ = mime;
     *fd_ = Some(MaybeRc::new(fd));
     *len = guard.1.as_ref().map_or(0, Mmap::len);
 
+    let qh = event_queue.handle();
     let supported_mimes = generate_supported_mimes(&mime);
     trace!("Offering mimes: {supported_mimes:?}");
     for (i, slot) in open.iter_mut().enumerate() {
-        let source = AutoDestroy(manager.create_data_source(qh, i));
+        let source = AutoDestroy(manager.create_data_source(&qh, i));
         for mime in &supported_mimes {
             source.offer((*mime).to_string());
         }
@@ -1239,15 +1344,23 @@ fn handle_paste_event(
         *slot = Some(source);
     }
     info!("Claimed selection ownership.");
+    event_queue.flush().map_err(DispatchError::from)?;
 
-    *pending_paste = auto_paste && trigger_paste;
-
-    if *pending_paste && virtual_keyboard.is_none() {
-        if let Some(virtual_keyboard_manager) = virtual_keyboard_manager {
-            let keyboard = virtual_keyboard::make(virtual_keyboard_manager, seat, qh)?;
-            *virtual_keyboard = Some(AutoDestroy(keyboard));
-        } else {
-            warn!("Virtual keyboard protocol not available: auto-paste will not work.");
+    if auto_paste && trigger_paste {
+        if virtual_keyboard.is_none() {
+            if let Some(virtual_keyboard_manager) = app.inner.virtual_keyboard_manager.as_ref() {
+                let keyboard = virtual_keyboard::make(virtual_keyboard_manager, seat, &qh)?;
+                *virtual_keyboard = Some(AutoDestroy(keyboard));
+            } else {
+                warn!("Virtual keyboard protocol not available: auto-paste will not work.");
+            }
+        }
+        if virtual_keyboard.is_some() {
+            app.inner.pending_paste = Some(PendingPaste::arm_at(
+                Instant::now(),
+                app.inner.wlr_activation_seq,
+                app.has_active_ringboard_egui(),
+            ));
         }
     }
 
@@ -1393,20 +1506,127 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for App {
         use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::Event;
 
         trace!("Foreign top level handle event: {event:?}");
-        if this.inner.pending_paste
-            && match *this.de {
-                De::Cosmic => matches!(event, Event::Done),
-                De::Other => matches!(event, Event::Done | Event::Closed),
-            }
-            && let Some((_, _, _, Some(keyboard))) = &this.inner.seats.get(this.inner.seats.active)
+        if this.inner.wlr_foreign_toplevels.is_none()
+            && this.inner.pending_paste.is_some()
+            && matches!(event, Event::Done)
         {
-            virtual_keyboard::paste(keyboard);
-            info!("Sent paste command.");
-
-            this.inner.pending_paste = false;
+            this.send_pending_paste();
         }
         if matches!(event, Event::Closed) {
             handle.destroy();
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for App {
+    fn event(
+        this: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        event: <ZwlrForeignToplevelManagerV1 as Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwlr_foreign_toplevel_manager_v1::Event;
+
+        match event {
+            Event::Toplevel { toplevel } => {
+                trace!("New wlr foreign top level: {:?}", toplevel.id());
+                this.inner
+                    .wlr_toplevels
+                    .insert(toplevel.id(), WlrToplevelState::default());
+            }
+            Event::Finished => {
+                trace!("Unsubscribing from wlr toplevel events.");
+                this.inner.wlr_foreign_toplevels.take();
+                this.inner.wlr_toplevels.clear();
+            }
+            _ => debug_assert!(
+                false,
+                "Unhandled wlr foreign top level manager event: {event:?}"
+            ),
+        }
+    }
+
+    event_created_child!(Self, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for App {
+    fn event(
+        this: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        event: <ZwlrForeignToplevelHandleV1 as Proxy>::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::Event;
+
+        trace!("Wlr foreign top level handle event: {event:?}");
+        match &event {
+            Event::AppId { app_id } => {
+                this.inner
+                    .wlr_toplevels
+                    .entry(handle.id())
+                    .or_default()
+                    .pending_is_ringboard_egui = app_id == RINGBOARD_EGUI_APP_ID;
+            }
+            Event::State { state } => {
+                this.inner
+                    .wlr_toplevels
+                    .entry(handle.id())
+                    .or_default()
+                    .pending_activated = wlr_state_is_activated(state);
+            }
+            Event::Done => {
+                let (is_ringboard, activated, became_activated, egui_deactivated) = {
+                    let entry = this.inner.wlr_toplevels.entry(handle.id()).or_default();
+                    let was_activated = entry.activated;
+                    let was_ringboard = entry.is_ringboard_egui;
+                    entry.is_ringboard_egui = entry.pending_is_ringboard_egui;
+                    entry.activated = entry.pending_activated;
+                    let became_activated = entry.activated && !was_activated;
+                    if became_activated {
+                        this.inner.wlr_activation_seq =
+                            this.inner.wlr_activation_seq.wrapping_add(1);
+                        entry.activated_seq = this.inner.wlr_activation_seq;
+                    }
+                    let egui_deactivated = was_ringboard && was_activated && !entry.activated;
+                    (
+                        entry.is_ringboard_egui,
+                        entry.activated,
+                        became_activated,
+                        egui_deactivated,
+                    )
+                };
+                if let Some(pending) = this.inner.pending_paste
+                    && !this.has_active_ringboard_egui()
+                    && ((!is_ringboard && became_activated)
+                        || (!pending.waiting_for_egui && !is_ringboard && activated)
+                        || (egui_deactivated
+                            && this.has_target_activated_since(pending.armed_activation_seq)))
+                {
+                    this.send_pending_paste();
+                }
+            }
+            Event::Closed => {
+                let was_ringboard = this
+                    .inner
+                    .wlr_toplevels
+                    .remove(&handle.id())
+                    .is_some_and(|t| t.is_ringboard_egui);
+                handle.destroy();
+                if was_ringboard
+                    && let Some(pending) = this.inner.pending_paste
+                    && !this.has_active_ringboard_egui()
+                    && this.has_target_activated_since(pending.armed_activation_seq)
+                {
+                    this.send_pending_paste();
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1472,5 +1692,39 @@ mod virtual_keyboard {
         keyboard.key(1, PASTE_KEY_INSERT, KeyState::Pressed.into());
         keyboard.key(2, PASTE_KEY_INSERT, KeyState::Released.into());
         keyboard.modifiers(0, 0, 0, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_paste_expires_at_deadline_and_clamps_timeout() {
+        let start = Instant::now();
+        let pending = PendingPaste::arm_at(start, 42, true);
+        let before = start + AUTO_PASTE_SAFETY_DISARM_DELAY - Duration::from_millis(1);
+        let at_deadline = start + AUTO_PASTE_SAFETY_DISARM_DELAY;
+        let after = at_deadline + Duration::from_millis(50);
+
+        assert!(!pending.expired_at(before));
+        assert!(pending.expired_at(at_deadline));
+        assert!(pending.expired_at(after));
+        assert_eq!(
+            pending.timeout_at(after),
+            Timespec::try_from(Duration::ZERO).unwrap()
+        );
+    }
+
+    #[test]
+    fn wlr_state_detects_activated_flag() {
+        use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::State;
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(State::Maximized as u32).to_ne_bytes());
+        assert!(!wlr_state_is_activated(&bytes));
+
+        bytes.extend_from_slice(&(State::Activated as u32).to_ne_bytes());
+        assert!(wlr_state_is_activated(&bytes));
     }
 }
