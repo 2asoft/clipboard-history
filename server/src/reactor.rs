@@ -9,11 +9,11 @@ use std::{
 
 use arrayvec::ArrayVec;
 use io_uring::{
-    IoUring, SubmissionQueue,
+    EnterFlags, IoUring, SubmissionQueue,
     cqueue::{Entry, buffer_select, more},
     opcode::{AcceptMulti, Close, PollAdd, RecvMsgMulti, SendMsg},
     squeue::{Flags, PushError},
-    types::Fixed,
+    types::{Fixed, SubmitArgs},
 };
 use log::{debug, info, trace, warn};
 use ringboard_core::{IoErr, dirs::socket_file, init_unix_server};
@@ -218,6 +218,18 @@ impl From<PushError> for CliError {
     }
 }
 
+fn submit_and_wait(uring: &IoUring, want: usize) -> io::Result<usize> {
+    if uring.params().is_feature_no_iowait() {
+        uring.submitter().submit_with_args_and_flags(
+            want,
+            &SubmitArgs::new(),
+            EnterFlags::NO_IOWAIT,
+        )
+    } else {
+        uring.submit_and_wait(want)
+    }
+}
+
 pub fn run(allocator: &mut Allocator) -> Result<(), CliError> {
     const REQ_TYPE_ACCEPT: u64 = 0;
     const REQ_TYPE_RECV: u64 = 1;
@@ -336,7 +348,7 @@ pub fn run(allocator: &mut Allocator) -> Result<(), CliError> {
         {
             let want = uring.submission().is_empty().into();
             trace!("Waiting for at least {want} events.");
-            match uring.submit_and_wait(want) {
+            match submit_and_wait(&uring, want) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 r => r,
             }
